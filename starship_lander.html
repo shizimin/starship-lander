@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>スターシップ 着陸ランダー（ドット絵）</title>
+  <style>
+    html, body {
+      background: #0b0e1a; /* 宇宙っぽい濃紺 */
+      margin: 0;
+      height: 100%;
+      color: #e6eef7;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+    }
+    .wrap {
+      display: grid;
+      place-items: center;
+      gap: 12px;
+      height: 100%;
+      padding: 16px;
+      box-sizing: border-box;
+    }
+    canvas {
+      image-rendering: pixelated; /* 近傍補間でドットをくっきり */
+      image-rendering: crisp-edges;
+      border-radius: 12px;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.6);
+      background: linear-gradient(#061020, #0b0e1a 60%, #1a1426 100%);
+    }
+    .hud {
+      display: grid;
+      grid-template-columns: repeat(4, max-content);
+      gap: 12px 20px;
+      align-items: center;
+      font-size: 14px;
+      opacity: 0.95;
+    }
+    .btns { display: flex; gap: 8px; flex-wrap: wrap; opacity: 0.85; }
+    button {
+      background: #1f2a44;
+      color: #e6eef7;
+      border: 1px solid #3b4b75;
+      border-radius: 10px;
+      padding: 8px 12px;
+      cursor: pointer;
+    }
+    button:hover { background: #274066; }
+    .hint { font-size: 13px; opacity: 0.8; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <canvas id="game" width="160" height="240"></canvas>
+    <div class="hud">
+      <div>速度: <span id="spd">0</span> m/s</div>
+      <div>高度: <span id="alt">0</span> m</div>
+      <div>燃料: <span id="fuel">0</span>%</div>
+      <div>風: <span id="wind">0</span> m/s</div>
+      <div class="hint" style="grid-column: 1/-1;">操作: ← / → で姿勢微調整（横スラスター）、Spaceでダウンスラスト（バーニヤ）。Rでリスタート。</div>
+      <div class="btns" style="grid-column: 1/-1;">
+        <button id="restart">R: リスタート</button>
+        <button id="easy">イージー</button>
+        <button id="normal">ノーマル</button>
+        <button id="hard">ハード</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+  // =============================================
+  // ドット絵スターシップ着陸ゲーム（1ファイル）
+  // - 仮想解像度: 160x240 を整数スケーリング
+  // - 左右キー: 横スラスター（微加速）
+  // - Space: 下向き主（?）バーニヤで減速
+  // - R: リスタート
+  // =============================================
+
+  const W = 160, H = 240; // 仮想解像度
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  ctx.imageSmoothingEnabled = false;
+
+  // 画面サイズに合わせてキャンバスを拡大（ドット保持）
+  function resizeCanvas() {
+    const scale = Math.max(3, Math.floor(Math.min(window.innerWidth*0.9 / W, (window.innerHeight*0.75) / H)));
+    canvas.style.width = (W*scale) + 'px';
+    canvas.style.height = (H*scale) + 'px';
+  }
+  window.addEventListener('resize', resizeCanvas);
+  resizeCanvas();
+
+  // HUD 要素
+  const spdEl = document.getElementById('spd');
+  const altEl = document.getElementById('alt');
+  const fuelEl = document.getElementById('fuel');
+  const windEl = document.getElementById('wind');
+
+  // 入力状態
+  const keys = new Set();
+  window.addEventListener('keydown', (e) => { keys.add(e.code); if(e.code === 'KeyR') reset(); });
+  window.addEventListener('keyup', (e) => { keys.delete(e.code); });
+
+  // 難易度パラメータ
+  const DIFF = {
+    easy:   { g: 0.05, thrust: 0.11, hthrust: 0.04, fuel: 100, vxOK: 0.8, vyOK: 1.1, windMax: 0.15 },
+    normal: { g: 0.06, thrust: 0.10, hthrust: 0.035, fuel: 85,  vxOK: 0.7, vyOK: 0.9, windMax: 0.25 },
+    hard:   { g: 0.065,thrust: 0.095,hthrust: 0.03,  fuel: 75,  vxOK: 0.6, vyOK: 0.8, windMax: 0.35 },
+  };
+  let mode = 'normal';
+
+  // ゲーム状態
+  let ship, pad, particles, state, params, wind;
+
+  function makeShip() {
+    return {
+      x: W/2, y: 40, // 初期位置
+      vx: 0, vy: 0,
+      fuel: params.fuel, // %
+      w: 8, h: 18, // 当たり判定サイズ（ピクセル）
+      alive: true,
+      landed: false
+    };
+  }
+
+  function makePad() {
+    const width = 36;
+    const x = Math.floor(20 + Math.random()*(W - 40 - width));
+    return { x, y: H-18, w: width, h: 4 };
+  }
+
+  function reset() {
+    params = DIFF[mode];
+    ship = makeShip();
+    pad = makePad();
+    particles = [];
+    state = 'play'; // 'play' | 'win' | 'fail'
+    wind = (Math.random()*2-1) * params.windMax; // 一定の横風
+    lastTime = performance.now();
+  }
+
+  document.getElementById('restart').onclick = reset;
+  document.getElementById('easy').onclick = () => { mode='easy'; reset(); };
+  document.getElementById('normal').onclick = () => { mode='normal'; reset(); };
+  document.getElementById('hard').onclick = () => { mode='hard'; reset(); };
+
+  // 粒子（エンジン炎・着地砂埃）
+  function addParticle(x, y, vx, vy, life, color) {
+    particles.push({x,y,vx,vy,life,color});
+  }
+
+  function updateParticles(dt) {
+    for (const p of particles) {
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vx *= 0.99;
+      p.vy += 0.01 * dt; // 微重力
+      p.life -= dt;
+    }
+    particles = particles.filter(p => p.life > 0 && p.y < H+10);
+  }
+
+  // ドット絵描画ヘルパ
+  function pxRect(x,y,w,h,color) {
+    ctx.fillStyle = color;
+    ctx.fillRect(Math.round(x), Math.round(y), Math.round(w), Math.round(h));
+  }
+
+  // スターシップをドットで描画（簡易）
+  function drawShip(s) {
+    const {x,y} = s;
+    // 本体（灰）
+    pxRect(x-3, y-8, 6, 16, '#bfc6d2');
+    // ノーズ
+    pxRect(x-2, y-10, 4, 2, '#d5dbe6');
+    // フィン（左右）
+    pxRect(x-5, y+2, 2, 4, '#9aa3b1');
+    pxRect(x+3, y+2, 2, 4, '#9aa3b1');
+    // 窓
+    pxRect(x-1, y-4, 2, 2, '#202a44');
+  }
+
+  function drawPad(p) {
+    // 着陸パッド（黄色/黒ストライプ風）
+    for (let i=0;i<p.w;i+=4) {
+      const c = (i/4)%2===0 ? '#e6d54a' : '#2a2a2a';
+      pxRect(p.x+i, p.y, 4, p.h, c);
+    }
+    // 台
+    pxRect(p.x-2, p.y+p.h, p.w+4, 6, '#3b2f3d');
+  }
+
+  function drawStars() {
+    // 星空（パーティクル風に点描）
+    ctx.fillStyle = '#0b0e1a';
+    ctx.fillRect(0,0,W,H);
+    ctx.fillStyle = '#cfe6ff';
+    for (let i=0;i<40;i++) {
+      const sx = (i*37 % W);
+      const sy = (i*91 % (H-80));
+      if (((i*13)%7)===0) ctx.fillRect(sx, sy, 1, 1);
+    }
+    // 地面
+    pxRect(0, H-8, W, 8, '#2b2033');
+  }
+
+  // 物理更新
+  function update(dt) {
+    if (state !== 'play') return;
+
+    // 重力 & 風
+    ship.vy += params.g * dt;
+    ship.vx += wind * 0.02 * dt;
+
+    // 入力
+    const thrusting = keys.has('Space') && ship.fuel > 0;
+    if (thrusting) {
+      ship.vy -= params.thrust * dt;
+      // メイン炎パーティクル
+      for (let i=0;i<2;i++) {
+        addParticle(ship.x + (Math.random()*2-1), ship.y+9, (Math.random()*0.2-0.1), (Math.random()*0.2+0.3), 20+Math.random()*10, '#ffdd66');
+      }
+      ship.fuel = Math.max(0, ship.fuel - 0.12*dt);
+    }
+
+    if (keys.has('ArrowLeft') && ship.fuel > 0) {
+      ship.vx -= params.hthrust * dt;
+      addParticle(ship.x+4, ship.y+4, Math.random()*0.3+0.2, (Math.random()*0.2-0.1), 15, '#a5d7ff');
+      ship.fuel = Math.max(0, ship.fuel - 0.05*dt);
+    }
+    if (keys.has('ArrowRight') && ship.fuel > 0) {
+      ship.vx += params.hthrust * dt;
+      addParticle(ship.x-4, ship.y+4, -Math.random()*0.3-0.2, (Math.random()*0.2-0.1), 15, '#a5d7ff');
+      ship.fuel = Math.max(0, ship.fuel - 0.05*dt);
+    }
+
+    // 速度制限（暴走防止）
+    ship.vx = Math.max(-2.0, Math.min(2.0, ship.vx));
+    ship.vy = Math.max(-2.0, Math.min(3.0, ship.vy));
+
+    // 位置更新
+    ship.x += ship.vx * dt;
+    ship.y += ship.vy * dt;
+
+    // 端で跳ね返らず、少しバウンド
+    if (ship.x < 8) { ship.x = 8; ship.vx *= -0.3; }
+    if (ship.x > W-8) { ship.x = W-8; ship.vx *= -0.3; }
+
+    // 接地判定
+    const footY = ship.y + ship.h/2;
+    const padTop = pad.y;
+    if (footY >= padTop && ship.y-ship.h/2 < padTop) {
+      // パッド範囲内？
+      const within = (ship.x > pad.x) && (ship.x < pad.x + pad.w);
+      if (within && Math.abs(ship.vx) <= params.vxOK && Math.abs(ship.vy) <= params.vyOK) {
+        // 成功
+        ship.landed = true;
+        state = 'win';
+        ship.vx = ship.vy = 0;
+        for (let i=0;i<20;i++) addParticle(ship.x + (Math.random()*10-5), pad.y, (Math.random()*0.6-0.3), -(Math.random()*0.4), 30, '#d7c289');
+      } else {
+        // 失敗（爆発）
+        state = 'fail';
+        explosion(ship.x, ship.y);
+      }
+    }
+
+    // 地面クラッシュ
+    if (ship.y + ship.h/2 >= H-8) {
+      state = 'fail';
+      explosion(ship.x, H-12);
+    }
+
+    updateParticles(dt);
+
+    // HUD 更新
+    const spd = Math.sqrt(ship.vx*ship.vx + ship.vy*ship.vy);
+    spdEl.textContent = spd.toFixed(2);
+    altEl.textContent = Math.max(0, (pad.y - (ship.y + ship.h/2))).toFixed(0);
+    fuelEl.textContent = ship.fuel.toFixed(0);
+    windEl.textContent = wind.toFixed(2);
+  }
+
+  function explosion(x, y) {
+    for (let i=0;i<60;i++) {
+      const ang = Math.random()*Math.PI*2;
+      const sp = Math.random()*1.6+0.2;
+      addParticle(x, y, Math.cos(ang)*sp, Math.sin(ang)*sp, 40+Math.random()*20, '#ff9966');
+    }
+  }
+
+  // 描画
+  function render() {
+    drawStars();
+    drawPad(pad);
+
+    // 影
+    const shadowW = 10 + Math.min(10, Math.abs(ship.vy*5));
+    pxRect(ship.x - shadowW/2, pad.y + pad.h + 4, shadowW, 1, '#00000055');
+
+    // パーティクル
+    for (const p of particles) {
+      pxRect(p.x, p.y, 1, 1, p.color);
+    }
+
+    if (state !== 'fail') {
+      drawShip(ship);
+    }
+
+    // メッセージ
+    ctx.fillStyle = '#e6eef7';
+    ctx.font = '8px monospace';
+    ctx.textBaseline = 'top';
+    if (state === 'win') {
+      centerText('着陸成功！ 🎉', H*0.35);
+      centerText('Rで再挑戦 / 難易度変更', H*0.35 + 12);
+    } else if (state === 'fail') {
+      centerText('クラッシュ！ 💥', H*0.35);
+      centerText('Rでリスタート', H*0.35 + 12);
+    } else if (ship.fuel <= 0) {
+      centerText('燃料ゼロ！ 慎重に…', 8);
+    }
+
+    // ランディングガイド（縦線）
+    ctx.globalAlpha = 0.2;
+    pxRect(pad.x + pad.w/2, 0, 1, pad.y, '#9ad1ff');
+    ctx.globalAlpha = 1.0;
+  }
+
+  function centerText(t, y) {
+    const w = ctx.measureText(t).width;
+    ctx.fillText(t, (W - w)/2, y);
+  }
+
+  // ループ
+  let lastTime = performance.now();
+  function loop(now) {
+    const dt = Math.min(30, now - lastTime) * 0.06; // dtスケール（60fps基準）
+    lastTime = now;
+    update(dt);
+    render();
+    requestAnimationFrame(loop);
+  }
+
+  reset();
+  requestAnimationFrame(loop);
+
+  // ちょっとした「月」や遠景（オプション）: タップ/クリックで移動
+  canvas.addEventListener('click', () => {
+    // 風をランダム変化（演出）
+    wind = (Math.random()*2-1) * params.windMax;
+  });
+
+  </script>
+</body>
+</html>
